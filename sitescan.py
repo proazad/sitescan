@@ -5,21 +5,50 @@ SiteScan
 Defensive, non-destructive website audit for sites YOU own or have permission to test.
 Stdlib only - works in Termux:  python sitescan.py
 """
-import sys, os, re, ssl, socket, time, json, argparse
+import sys, os, re, ssl, socket, time, json, argparse, getpass, secrets
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urljoin, quote
+from urllib.parse import urlparse, urljoin, quote, parse_qsl
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 
-UA = "SiteScan/1.2 (+defensive audit; own-site only)"
+UA = "SiteScan/1.3 (+defensive pro audit; authorised sites only)"
 TIMEOUT = 12
 findings = []  # dicts: sev, title, detail, fix, category
 passes = []
 google_results = {}
 pages_crawled = 0
+TARGET_HOST = ""
+AUTH_COOKIE = ""  # in-memory only, never stored/logged/reported
+inventory = {k: set() for k in ("pages","forms","inputs","parameters","api_endpoints",
+             "external_domains","cookies","auth_pages","js_files","graphql_endpoints")}
+
+def owasp_for(title, category=""):
+    t = (title + " " + category).lower()
+    if any(k in t for k in ("cors","csrf","origin","clickjacking","header","hsts","csp","content-security","referrer","permissions","x-")):
+        return "A05:2021 Security Misconfiguration"
+    if any(k in t for k in ("sensitive","exposed","accessible","directory","source map","secret","api key","private key",".env",".git","backup","jwt","cookie")):
+        return "A01:2021 Broken Access Control / A02 Cryptographic Failures"
+    if any(k in t for k in ("tls","certificate","https","mixed","cipher")):
+        return "A02:2021 Cryptographic Failures"
+    if any(k in t for k in ("login","password","rate-limit","lockout","auth","session")):
+        return "A07:2021 Identification and Authentication Failures"
+    if any(k in t for k in ("reflect","canary","eval","inline handler","javascript:","xss","redirect","host-header","host header")):
+        return "A03:2021 Injection / XSS (canary evidence only)"
+    if any(k in t for k in ("outdated","library","wordpress","version disclosed","jquery","bootstrap")):
+        return "A06:2021 Vulnerable and Outdated Components"
+    if any(k in t for k in ("spf","dmarc","caa","dns","subdomain","takeover","email")):
+        return "A05:2021 Security Misconfiguration (DNS/email)"
+    if any(k in t for k in ("method","graphql","api","server","trace","put","delete")):
+        return "A05:2021 Security Misconfiguration / API exposure"
+    if any(k in t for k in ("safe browsing","malware","phishing")):
+        return "A08:2021 Software and Data Integrity Failures"
+    return "A04:2021 Insecure Design / general hardening"
 
 def add(sev, title, detail="", fix="", category="General"):
-    findings.append(dict(sev=sev, title=title, detail=detail, fix=fix, category=category))
+    findings.append(dict(sev=sev, title=title, detail=detail, evidence=detail, fix=fix,
+                         category=category, owasp=owasp_for(title, category),
+                         retest="Fix, redeploy, then re-run SiteScan Pro Audit on the same URL and confirm this finding is gone."))
+
 def ok(title):
     passes.append(title)
 
@@ -40,6 +69,8 @@ def fetch(url, method="GET", headers=None, follow=True, data=None, timeout=None,
 def _fetch_once(url, method="GET", headers=None, follow=True, data=None, timeout=None, max_bytes=600_000):
     h = {"User-Agent": UA, "Accept": "*/*"}
     if headers: h.update(headers)
+    if AUTH_COOKIE and TARGET_HOST and urlparse(url).hostname == TARGET_HOST:
+        h.setdefault("Cookie", AUTH_COOKIE)
     req = Request(url, headers=h, method=method, data=data)
     opener = build_opener() if follow else build_opener(NoRedirect)
     t0 = time.time()
@@ -50,14 +81,16 @@ def _fetch_once(url, method="GET", headers=None, follow=True, data=None, timeout
             except Exception as e:
                 body = getattr(e, "partial", b"") or b""
             return dict(status=r.status, headers=dict(r.headers), body=body,
+                        set_cookies=(r.headers.get_all("Set-Cookie") or []),
                         final=r.geturl(), time=time.time()-t0)
     except HTTPError as e:
         try: body = e.read(200_000)
         except Exception: body = b""
         return dict(status=e.code, headers=dict(e.headers or {}), body=body,
+                    set_cookies=((e.headers.get_all("Set-Cookie") or []) if e.headers else []),
                     final=url, time=time.time()-t0)
     except Exception as e:
-        return dict(status=0, headers={}, body=b"", final=url,
+        return dict(status=0, headers={}, body=b"", set_cookies=[], final=url,
                     time=time.time()-t0, error=str(e))
 
 def hdr(headers, name):
@@ -132,6 +165,88 @@ def check_tls(host):
         else:
             add("HIGH", "TLS/HTTPS connection problem", str(e), "Install a valid certificate and force HTTPS.")
 
+
+# ---------- Attack-surface inventory + JS analysis (passive) ----------
+SECRET_PATTERNS = [
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[0-9A-Za-z]{30,}\b")),
+    ("Stripe live secret key", re.compile(r"\bsk_live_[0-9A-Za-z]{16,}\b")),
+    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("Generic secret assignment", re.compile(r"(?i)(?:api[_-]?key|client[_-]?secret|access[_-]?token)\s*[:=]\s*[\"']([0-9A-Za-z_\-]{16,})[\"']")),
+]
+def _mask(v):
+    v = str(v)
+    return (v[:4] + "..." + v[-2:]) if len(v) > 8 else "***"
+
+def note_cookies(resp, where=""):
+    for c in (resp.get("set_cookies") or []):
+        name = c.split("=", 1)[0].strip()
+        flags = [f for f in ("Secure", "HttpOnly", "SameSite") if f.lower() in c.lower()]
+        inventory["cookies"].add(f"{name} ({', '.join(flags) if flags else 'no flags'})")
+        if re.search(r"eyJ[0-9A-Za-z_\-]+\.[0-9A-Za-z_\-]+\.", c):
+            add("LOW", f"JWT-looking token in cookie '{name}'", f"{where} value masked: {_mask(c.split('=',1)[1].split(';')[0])}",
+                "Keep JWTs HttpOnly+Secure+SameSite, short expiry, strong signing key; never alg=none.", "Pro audit")
+
+def scan_js_text(source, text):
+    for m in re.finditer(r"""(?:fetch|axios(?:\.(?:get|post|put|delete|patch))?|\$\.ajax|XMLHttpRequest)[^\"'\n]{0,40}[\"']([^\"']+)[\"']""", text):
+        u = m.group(1)
+        if u.startswith("/") or "/api" in u or "graphql" in u.lower():
+            inventory["api_endpoints"].add(u[:160])
+    for m in re.finditer(r"""[\"']((?:/api/|/v\d+/|/graphql)[^\"'\s<>]{0,140})[\"']""", text):
+        inventory["api_endpoints"].add(m.group(1)[:160])
+    for label, rx in SECRET_PATTERNS:
+        for m in rx.finditer(text):
+            val = m.group(1) if m.lastindex else m.group(0)
+            # Skip obvious placeholders / public IDs
+            if re.search(r"(?i)example|placeholder|your[-_]|xxxx|test", val):
+                continue
+            add("HIGH", f"Possible secret in client code: {label}",
+                f"{source} masked value {_mask(val)} (full value never printed)",
+                "Remove from client code, rotate the secret, keep secrets server-side only.", "Pro audit")
+            break
+    if re.search(r"""alg["']?\s*[:=]\s*["']none["']""", text, re.I):
+        add("HIGH", "JWT alg=none pattern in client code", source,
+            "Reject alg=none server-side; verify signature with a fixed strong algorithm.", "Pro audit")
+    if re.search(r"localStorage\.(?:setItem|getItem)\s*\(\s*[\"'][^\"']*(?:token|jwt|auth)", text, re.I):
+        add("MEDIUM", "Auth token handled in localStorage (JS hint)", source,
+            "Prefer HttpOnly+Secure+SameSite cookies; localStorage tokens are readable by any XSS.", "Pro audit")
+    if re.search(r"eyJ[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]*", text):
+        add("MEDIUM", "JWT-looking token embedded in client code", source + " (masked)",
+            "Remove embedded tokens, rotate if real, issue short-lived tokens server-side.", "Pro audit")
+
+def scan_html_inventory(url, html, host):
+    inventory["pages"].add(url)
+    if re.search(r"(login|signin|sign-in|/admin|dashboard)", url, re.I) or \
+       re.search(r'type\s*=\s*["\']password["\']', html, re.I):
+        inventory["auth_pages"].add(url)
+    for form in re.findall(r"<form\b[^>]*>.*?</form>", html, re.I | re.S):
+        tag = re.match(r"<form\b[^>]*>", form, re.I).group(0)
+        am = re.search(r'action\s*=\s*["\']([^"\']*)', tag, re.I)
+        mm = re.search(r'method\s*=\s*["\']([^"\']*)', tag, re.I)
+        action = urljoin(url, am.group(1)) if am and am.group(1) else url
+        inventory["forms"].add(f"{(mm.group(1) if mm else 'GET').upper()} {action}")
+        for inp in re.findall(r"<(?:input|textarea|select)\b[^>]*>", form, re.I):
+            nm = re.search(r'name\s*=\s*["\']([^"\']+)', inp, re.I)
+            tp = re.search(r'type\s*=\s*["\']([^"\']+)', inp, re.I)
+            if nm:
+                inventory["inputs"].add(f"{nm.group(1)} ({tp.group(1) if tp else 'text'}) @ {action}")
+    for href in re.findall(r'(?:href|src|action)\s*=\s*["\']([^"\']+)', html, re.I):
+        full = urljoin(url, href)
+        pu = urlparse(full)
+        if pu.hostname and pu.hostname != host:
+            inventory["external_domains"].add(pu.hostname)
+        for k, _v in parse_qsl(pu.query):
+            inventory["parameters"].add(f"{k} @ {pu.scheme}://{pu.netloc}{pu.path}")
+        if "/api/" in pu.path or "graphql" in pu.path.lower():
+            inventory["api_endpoints"].add(full[:160])
+    for src in re.findall(r'<script[^>]+src\s*=\s*["\']([^"\']+)', html, re.I):
+        inventory["js_files"].add(urljoin(url, src))
+    # inline script endpoint/secret hints (passive read only)
+    for block in re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.I | re.S):
+        if block.strip():
+            scan_js_text(url + " (inline script)", block[:200000])
+
 # ---------- Deep crawl (same-site, polite, capped) ----------
 SKIP_EXT = re.compile(r"\.(png|jpe?g|gif|webp|svg|ico|css|js|mjs|woff2?|ttf|eot|pdf|zip|gz|mp4|mp3|xml|json|txt)(\?|$)", re.I)
 LIB_RULES = [
@@ -151,6 +266,9 @@ def deep_crawl(base, host, home_body, max_pages=30):
     global pages_crawled
     queue, seen = [], set()
     def enqueue(u):
+        pu0 = urlparse(u)
+        for k, _v in parse_qsl(pu0.query):
+            inventory["parameters"].add(f"{k} @ {pu0.scheme}://{pu0.netloc}{pu0.path}")
         u = clean_url(u)
         p = urlparse(u)
         if p.hostname != host or SKIP_EXT.search(p.path):
@@ -197,6 +315,8 @@ def deep_crawl(base, host, home_body, max_pages=30):
             hit("unreachable_page", url)
             continue
         html = r["body"].decode("utf-8", "ignore")
+        note_cookies(r, url)
+        scan_html_inventory(url, html, host)
         ctype = (hdr(r["headers"], "Content-Type") or "").lower()
         if "html" not in ctype and "<html" not in html[:2000].lower():
             continue
@@ -258,6 +378,19 @@ def deep_crawl(base, host, home_body, max_pages=30):
             if len(seen) + len(queue) < max_pages * 3:
                 enqueue(urljoin(url, href))
 
+    # Fetch up to 10 same-site JS files (passive read): endpoints, secrets, source maps
+    js_same = [u for u in sorted(inventory["js_files"]) if urlparse(u).hostname == host][:10]
+    for ju in js_same:
+        jr = fetch(ju, timeout=10, max_bytes=400_000)
+        if jr["status"] == 200:
+            scan_js_text(ju, jr["body"].decode("utf-8", "ignore"))
+        mr = fetch(ju + ".map", method="HEAD", follow=False, timeout=8)
+        if mr["status"] == 200:
+            add("MEDIUM", "JavaScript source map publicly accessible", ju + ".map",
+                "Remove .map files from production or restrict access; they reveal original source.", "Pro audit")
+        time.sleep(0.2)
+    if js_same:
+        ok(f"JavaScript files analysed (passive): {len(js_same)}")
     ok(f"Deep crawl: {pages_crawled} same-site pages checked")
     if ext_scripts:
         ok("External script domains: " + ", ".join(sorted(ext_scripts)[:10]))
@@ -285,6 +418,106 @@ def deep_crawl(base, host, home_body, max_pages=30):
     for key, sev, title, fix in rules:
         if key in agg:
             add(sev, f"{title} ({agg[key][0]} page(s))", agg[key][1], fix, "Deep scan")
+
+
+# ---------- Pro Audit benign probes (canary only, no exploitation) ----------
+def pro_checks(base, host):
+    canary = "sscan" + secrets.token_hex(4)
+    # 1) Reflected canary in discovered + common search parameters
+    targets = []
+    for item in sorted(inventory["parameters"]):
+        if " @ " in item:
+            k, u = item.split(" @ ", 1)
+            if urlparse(u).hostname == host:
+                targets.append((u, k))
+    for k in ("q", "search", "query", "s", "keyword"):
+        targets.append((base + "/", k))
+    for sp in ("/search/", "/search"):
+        targets.append((base + sp, "q"))
+    seen_t, probes = set(), 0
+    reflected, raw_reflected = [], []
+    for u, k in targets:
+        if (u, k) in seen_t or probes >= 20:
+            continue
+        seen_t.add((u, k)); probes += 1
+        marker = f'{canary}<>"\''
+        sep = "&" if "?" in u else "?"
+        r = fetch(f"{u}{sep}{quote(k)}={quote(marker, safe='')}", timeout=10)
+        body = r["body"].decode("utf-8", "ignore")
+        if marker in body:
+            raw_reflected.append(f"{u}?{k}=")
+        elif canary in body:
+            reflected.append(f"{u}?{k}=")
+        time.sleep(0.25)
+    if raw_reflected:
+        add("MEDIUM", "Reflected canary returned UNENCODED (possible XSS surface)",
+            "; ".join(raw_reflected[:5]) + f" | benign marker {canary} with <>\"' came back raw. No script payload was sent.",
+            "HTML-encode all reflected input; add a strict CSP; retest with a browser-based DAST.", "Pro audit")
+    elif reflected:
+        ok(f"Reflected canary appears encoded/escaped on {len(reflected)} parameter(s) (no raw reflection)")
+    else:
+        ok("No reflected canary found in tested parameters/search")
+    # 2) Open redirect on discovered redirect-like parameters (Location check only)
+    redir_params = [t for t in targets if re.search(r"(next|url|redirect|return|continue|dest|target)", t[1], re.I)]
+    found_redir = False
+    for u, k in redir_params[:8]:
+        sep = "&" if "?" in u else "?"
+        r = fetch(f"{u}{sep}{quote(k)}={quote('https://example.com/', safe='')}", follow=False, timeout=10)
+        loc = hdr(r["headers"], "Location") or ""
+        if loc.startswith("https://example.com"):
+            add("HIGH", f"Open redirect via parameter '{k}'", f"{u} -> {loc}",
+                "Only allow relative/internal redirect targets (allowlist).", "Pro audit")
+            found_redir = True
+        time.sleep(0.2)
+    if redir_params and not found_redir:
+        ok("Discovered redirect parameters did not redirect to example.com")
+    # 3) CORS probe on homepage + discovered API endpoints
+    cors_targets = [base + "/"] + [u for u in sorted(inventory["api_endpoints"])
+                                   if u.startswith("http") and urlparse(u).hostname == host][:5]
+    for u in cors_targets:
+        r = fetch(u, headers={"Origin": "https://example.com"}, timeout=10)
+        acao = hdr(r["headers"], "Access-Control-Allow-Origin") or ""
+        acac = (hdr(r["headers"], "Access-Control-Allow-Credentials") or "").lower()
+        if acao == "https://example.com" and acac == "true":
+            add("HIGH", "CORS reflects foreign Origin WITH credentials", u,
+                "Allowlist trusted origins only; never reflect arbitrary Origin with credentials.", "Pro audit")
+        elif acao == "https://example.com":
+            add("MEDIUM", "CORS reflects foreign Origin", u,
+                "Allowlist trusted origins only.", "Pro audit")
+        time.sleep(0.2)
+    ok(f"CORS foreign-Origin probe done on {len(cors_targets)} URL(s)")
+    # 4) Host-header reflection canary
+    try:
+        fake = canary + ".example.com"
+        r = fetch(base + "/", headers={"Host": fake}, follow=False, timeout=10)
+        body = r["body"].decode("utf-8", "ignore")
+        loc = hdr(r["headers"], "Location") or ""
+        if fake in body or fake in loc:
+            add("MEDIUM", "Host header reflected in response (canary)", f"Host: {fake} reflected in body/Location",
+                "Validate Host against an allowlist; build absolute URLs from config, not Host header.", "Pro audit")
+        else:
+            ok("Host-header canary not reflected")
+    except Exception:
+        ok("Host-header probe skipped (request rejected/unreachable)")
+    # 5) GraphQL endpoint presence (no introspection query sent)
+    for path in ("/graphql", "/api/graphql", "/v1/graphql"):
+        r = fetch(base + path, method="HEAD", follow=False, timeout=8)
+        if r["status"] in (200, 400, 405):
+            inventory["graphql_endpoints"].add(base + path + f" (HTTP {r['status']})")
+            add("LOW", "GraphQL endpoint present (presence only, not queried)", base + path,
+                "Disable introspection in production, enforce auth + query depth/complexity limits.", "Pro audit")
+        time.sleep(0.15)
+    # 6) Subdomain takeover hints (CNAME to known hosted services; hint only)
+    takeover_svc = ("github.io", "herokuapp.com", "s3.amazonaws.com", "azurewebsites.net",
+                    "cloudfront.net", "netlify.app", "vercel.app", "pages.dev", "bitbucket.io", "ghost.io")
+    for sub in ("www", "blog", "shop", "app", "api", "dev", "staging", "mail", "cdn", "docs"):
+        fqdn = f"{sub}.{host}"
+        for cname in dns_query(fqdn, "CNAME"):
+            if any(svc in cname.lower() for svc in takeover_svc):
+                add("LOW", f"Possible subdomain-takeover surface: {fqdn}",
+                    f"CNAME -> {cname} (hosted service). Hint only - verify the target is still claimed by you.",
+                    "Remove dangling CNAMEs or reclaim the hosted target.", "Pro audit")
+    ok("Subdomain CNAME takeover-hint check done (common subdomains)")
 
 # ---------- Google checks ----------
 def google_checks(base):
@@ -334,7 +567,7 @@ def google_checks(base):
         return
     try:
         payload = json.dumps({
-            "client": {"clientId": "sitescan", "clientVersion": "1.2"},
+            "client": {"clientId": "sitescan", "clientVersion": "1.3"},
             "threatInfo": {
                 "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
                 "platformTypes": ["ANY_PLATFORM"],
@@ -368,13 +601,18 @@ def main():
     ap.add_argument("--deep", action="store_true", help="Deep scan (default)")
     ap.add_argument("--pages", type=int, default=30, help="Max pages to crawl in deep scan (default 30)")
     ap.add_argument("--no-google", action="store_true", help="Skip Google PageSpeed/Safe Browsing")
+    ap.add_argument("--pro", action="store_true", help="Pro Audit mode (default with deep scan)")
+    ap.add_argument("--confirm-domain", default="", help="Type the domain to confirm you own / have permission (required for deep/pro)")
+    ap.add_argument("--auth-cookie-env", default="SITESCAN_COOKIE",
+                    help="Env var holding a Cookie header for authenticated crawl (never stored/logged)")
     args = ap.parse_args()
     url = args.url
     if not url:
-        print("SiteScan v1.2 - Deep Website Security Checker")
-        print("WARNING: Only test sites you own or have permission for.")
+        print("SiteScan v1.3 - Pro Audit (penetration-test-style, defensive)")
+        print("WARNING: Only test sites you own or have written permission for.")
+        print("No exploitation, no brute force, no data extraction. Benign canary markers only.")
         url = input("Enter site URL (e.g. https://example.com): ").strip()
-        mode = input("Deep scan A-Z + Google checks? [Y/n]: ").strip().lower()
+        mode = input("Pro Audit deep scan A-Z + Google checks? [Y/n]: ").strip().lower()
         if mode in ("n", "no"):
             args.quick = True
     if not re.match(r"^https?://", url):
@@ -382,6 +620,25 @@ def main():
     parsed = urlparse(url)
     host = parsed.hostname or ""
     base = f"{parsed.scheme}://{parsed.netloc}"
+    global TARGET_HOST, AUTH_COOKIE
+    TARGET_HOST = host
+    if not args.quick:
+        confirm = (args.confirm_domain or "").strip().lower()
+        if confirm != host.lower():
+            if sys.stdin.isatty():
+                print(f"\nAUTHORISATION: Pro Audit sends benign canary probes to {host}.")
+                confirm = input(f"Type the domain exactly to confirm you own it / have permission [{host}]: ").strip().lower()
+            if confirm != host.lower():
+                print("ERROR: Authorisation not confirmed. Deep/Pro mode aborted. "
+                      "Use --quick, or re-run and type the domain / pass --confirm-domain " + host)
+                return 2
+        AUTH_COOKIE = os.environ.get(args.auth_cookie_env, "").strip()
+        if not AUTH_COOKIE and sys.stdin.isatty() and not args.json:
+            ans = input("Authenticated scan? Paste your Cookie header to crawl login-only pages? [y/N]: ").strip().lower()
+            if ans in ("y", "yes"):
+                AUTH_COOKIE = getpass.getpass("Cookie header (hidden input, never stored/logged, do not share): ").strip()
+        if AUTH_COOKIE:
+            ok("Authenticated scan: ON (cookie held in memory only, masked, never reported)")
     print(f"\nChecking: {base}\n" + "=" * 60, file=sys.stderr)
 
     # HTTP -> HTTPS redirect
@@ -402,6 +659,8 @@ def main():
         print("ERROR: Site unreachable:", home.get("error"))
         return 1
     H, body = home["headers"], home["body"].decode("utf-8", "ignore")
+    note_cookies(home, base + "/")
+    scan_html_inventory(base + "/", body, host)
     ok(f"Homepage loads (HTTP {home['status']}, {home['time']:.2f}s)")
     if home["time"] > 3:
         add("LOW", "Slow homepage response", f"{home['time']:.2f}s", "Use CDN/cache, compress images.")
@@ -441,7 +700,7 @@ def main():
             ok(f"{name}: {v} (no version)")
 
     # Cookies
-    cookies = [v for k, v in H.items() if k.lower() == "set-cookie"]
+    cookies = home.get("set_cookies") or [v for k, v in H.items() if k.lower() == "set-cookie"]
     # urllib collapses headers; also check raw via info if needed
     if not cookies:
         ok("No cookies set on homepage")
@@ -512,6 +771,8 @@ def main():
             login_pages.append((path, r))
     if login_pages:
         ok("Login/admin pages found: " + ", ".join(p for p, _ in login_pages))
+        for pth, _r in login_pages:
+            inventory["auth_pages"].add(base + pth)
     for path, r in login_pages[:4]:
         html = r["body"].decode("utf-8", "ignore")
         if 'type="password"' in html.lower() or "type='password'" in html.lower():
@@ -561,6 +822,8 @@ def main():
         ("/.well-known/security.txt", "LOW", "security.txt missing"),
     ]:
         r = fetch(base + path, method="HEAD")
+        if r["status"] != 200:  # some CDNs reject HEAD
+            r = fetch(base + path, timeout=10, max_bytes=5000)
         if r["status"] == 200: ok(f"{path} present")
         else: add(sev, title, "", f"Add {path}.")
 
@@ -606,6 +869,8 @@ def main():
     if not args.quick:
         print(f"\nDeep scan: crawling up to {args.pages} same-site pages (polite, please wait)...", file=sys.stderr)
         deep_crawl(base, host, body, max_pages=max(1, args.pages))
+        print("Pro Audit: benign canary / CORS / host-header / GraphQL / takeover-hint probes...", file=sys.stderr)
+        pro_checks(base, host)
         if not args.no_google:
             print("Google checks: PageSpeed + Safe Browsing (please wait)...", file=sys.stderr)
             google_checks(base)
@@ -627,8 +892,15 @@ def main():
     grade = "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 55 else "D" if score >= 35 else "F"
 
     if args.json:
-        print(json.dumps(dict(url=base, score=score, grade=grade, version="1.2",
+        owasp_summary = {}
+        for f in findings:
+            owasp_summary[f["owasp"]] = owasp_summary.get(f["owasp"], 0) + 1
+        print(json.dumps(dict(url=base, score=score, grade=grade, version="1.3",
+                              mode=("quick" if args.quick else "pro-audit"),
+                              authenticated=bool(AUTH_COOKIE),
                               pages_crawled=pages_crawled, google=google_results,
+                              attack_surface={k: sorted(v)[:100] for k, v in inventory.items()},
+                              owasp_summary=owasp_summary,
                               findings=findings, passes=passes), ensure_ascii=False, indent=2))
         return 0
 
@@ -636,6 +908,23 @@ def main():
     print(f"Problems: {len(findings)}   Passed: {len(passes)}   Pages crawled: {pages_crawled}")
     if google_results:
         print("Google: " + json.dumps(google_results))
+    print("\nATTACK SURFACE INVENTORY:")
+    labels = [("pages","Pages crawled"),("auth_pages","Auth/login pages"),("forms","Forms"),
+              ("inputs","Form inputs"),("parameters","URL parameters"),("api_endpoints","API endpoints (HTML/JS)"),
+              ("graphql_endpoints","GraphQL endpoints"),("external_domains","External domains"),
+              ("cookies","Cookies (name + flags)"),("js_files","JS files")]
+    for key, label in labels:
+        vals = sorted(inventory[key])
+        print(f"  {label}: {len(vals)}" + ((" | " + "; ".join(vals[:8])) if vals else ""))
+    if AUTH_COOKIE:
+        print("  Authenticated scan: yes (cookie masked, not stored)")
+    owasp_summary = {}
+    for f in findings:
+        owasp_summary[f["owasp"]] = owasp_summary.get(f["owasp"], 0) + 1
+    if owasp_summary:
+        print("\nOWASP TOP 10 MAPPING (finding counts):")
+        for k in sorted(owasp_summary):
+            print(f"  {k}: {owasp_summary[k]}")
     if findings:
         print("\nPROBLEMS BY CATEGORY (most serious first in each):")
         cats = []
@@ -647,14 +936,18 @@ def main():
             for f in sorted([x for x in findings if x.get("category", "General") == cat],
                             key=lambda x: -weights[x["sev"]]):
                 print(f"\n[{f['sev']}] {f['title']}")
-                if f["detail"]: print(f"   Detail: {f['detail']}")
+                print(f"   OWASP: {f['owasp']}")
+                if f["detail"]: print(f"   Evidence: {f['detail']}")
                 if f["fix"]: print(f"   Fix: {f['fix']}")
+                print(f"   Retest: {f['retest']}")
     else:
         print("\nNo problems found!")
     print("\nPASSED:")
     for title in passes:
         print(f"   [OK] {title}")
-    print("\nNote: basic defensive audit only - not a full penetration test.")
+    print("\nNote: Pro Audit = penetration-test-STYLE defensive assessment (DAST-lite).")
+    print("No exploitation/brute force/data extraction was performed. A human pentester")
+    print("with source access and manual testing can still find issues this tool cannot.")
     return 0
 
 if __name__ == "__main__":

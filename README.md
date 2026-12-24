@@ -1,12 +1,16 @@
-# SiteScan v1.2 - Deep Scan
+# SiteScan v1.3 - Pro Audit
 
 **Defensive website security checker - deep A-to-Z scan for small/medium websites, with a clear English report.**
 
-New in v1.2: **deep crawl** (up to 30 same-site pages from homepage + sitemap), **Google PageSpeed Insights** scores, **Google Safe Browsing** check (free API key), expanded exposed-file list, TLS cipher/SAN/old-version checks, DNS MX/NS records, HTTP method check, broken-link / SEO / outdated-JavaScript-library detection.
+New in v1.3 **Pro Audit**: penetration-test-**style** defensive assessment - **authorisation confirmation** (type the domain), **attack-surface inventory** (pages, forms, inputs, URL parameters, API/GraphQL endpoints found in HTML/JS, external domains, cookies, auth pages), **OWASP Top 10 mapping** with evidence/fix/retest per finding, **benign canary probes** (reflected-marker encoding, open-redirect to example.com, CORS foreign-Origin, host-header reflection), JS secret-pattern scan (values masked), source-map exposure, subdomain-takeover CNAME hints, and optional **authenticated scan** (paste your own Cookie header; held in memory only, never stored/logged/reported).
+
+Also included from v1.2: **deep crawl** (up to 30 same-site pages), **Google PageSpeed Insights** scores, **Google Safe Browsing** check (free API key), TLS/DNS/HTTP-method checks, broken-link / SEO / outdated-JavaScript-library detection.
+
+> **Honest limit:** Pro Audit is **DAST-lite**, not a human penetration tester. It never exploits, brute-forces credentials, bypasses auth, extracts data, or sends destructive/injection payloads - only benign canary markers and normal requests. It cannot prove a site is hack-proof; manual testing with source access finds more.
 
 SiteScan checks your own website for common security weaknesses and explains every problem **and its fix** in clear **English**, with a score out of 100. It runs anywhere Python runs - especially **Termux on Android**. No extra packages needed (Python standard library only).
 
-> **Disclaimer:** Only scan websites you own or have written permission to test. Scanning others' sites without permission may be illegal. SiteScan is a basic defensive audit, **not** a full penetration test, and it never exploits, brute-forces, or damages anything.
+> **Disclaimer:** Only scan websites you own or have written permission to test. Scanning others' sites without permission may be illegal. SiteScan is a defensive Pro Audit (DAST-lite), **not** a human penetration test, and it never exploits, brute-forces, extracts data, or damages anything. Deep/Pro mode requires typing the domain to confirm ownership/permission.
 >
 ---
 
@@ -28,6 +32,10 @@ SiteScan checks your own website for common security weaknesses and explains eve
 | **Google PageSpeed** | Mobile Performance / SEO / Accessibility / Best-Practices scores from Google PageSpeed Insights |
 | **Google Safe Browsing** | Checks if Google flags the site for malware/phishing (needs free API key, see below) |
 | Server/DNS | HTTP methods (OPTIONS), TLS cipher + certificate SAN subdomains + old TLS 1.0/1.1, DNS SPF/DMARC/CAA/MX/NS |
+| **Pro Audit inventory** | Pages, forms, inputs, URL parameters, API endpoints in HTML/JS (fetch/XHR paths), GraphQL presence, external domains, cookies + flags, auth/login pages, JS files |
+| **Pro Audit probes** | Benign reflected canary (encoding check), open-redirect to example.com, CORS foreign-Origin (+credentials), host-header canary, source-map exposure, JS secrets (masked), JWT alg=none / localStorage-token hints, subdomain-takeover CNAME hints |
+| **OWASP mapping** | Every finding: OWASP Top 10 category, severity, evidence, fix, retest note |
+| **Authenticated scan** | Optional: paste your own Cookie header to crawl login-only pages (memory only, masked, never stored/logged) |
 
 > Note: some protections (CSRF Origin check, login lockout after failed attempts) run server-side and are invisible from outside. SiteScan reports those as **"could not be verified from outside"** (low severity) - that is not proof they are missing.
 
@@ -64,7 +72,7 @@ cd sitescan
 ```bash
 python sitescan.py
 ```
-Then type your site link, e.g. `https://example.com` and press Enter.
+Then type your site link, e.g. `https://example.com` and press Enter. For Pro Audit it then asks you to **type the domain exactly** to confirm you own it / have permission, and optionally paste a Cookie header for an authenticated scan (hidden input; never share it).
 
 **Or** give the URL directly:
 ```bash
@@ -78,10 +86,13 @@ python sitescan.py https://example.com --json > report.json
 
 **Deep scan options** (deep + Google is the default):
 ```bash
-python sitescan.py https://example.com            # deep scan, 30 pages, Google checks
-python sitescan.py https://example.com --pages 10 # crawl only 10 pages (faster)
-python sitescan.py https://example.com --quick    # homepage-only quick scan
-python sitescan.py https://example.com --no-google
+python sitescan.py https://example.com --confirm-domain example.com            # Pro Audit, 30 pages, Google
+python sitescan.py https://example.com --confirm-domain example.com --pages 10 # crawl only 10 pages (faster)
+python sitescan.py https://example.com --quick    # homepage-only quick scan (no confirmation needed)
+python sitescan.py https://example.com --confirm-domain example.com --no-google
+# Authenticated scan (your own login cookie; do not share/commit it):
+export SITESCAN_COOKIE="session=your-own-cookie-value"
+python sitescan.py https://example.com --confirm-domain example.com
 ```
 
 ### Optional free Google API keys
@@ -133,7 +144,8 @@ No `pip install` needed - **zero dependencies**.
 - Free and open source (MIT)
 
 ## Limitations
-- Defensive audit only - it cannot find deep bugs (SQL injection, logic flaws) like a full penetration test; no exploitation, brute force, or injection payloads, ever
+- Pro Audit / DAST-lite only - it cannot find deep bugs (SQL injection, logic flaws, auth bypass) like a human penetration tester; no exploitation, brute force, data extraction, or destructive/injection payloads, ever - benign canary markers only
+- Canary/CORS/host-header findings are evidence to verify manually, not proof of exploitability; some may be false positives
 - Deep crawl is capped (30 pages default) - made for small/medium sites, not every page of a huge site
 - Google checks need internet and Google quota; if Google is unreachable/quota-exceeded they are skipped and the rest of the scan still finishes
 - Some checks (TLS expiry) need a direct connection; behind a proxy/VPN they may be skipped
