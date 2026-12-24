@@ -1,4 +1,4 @@
-# SiteScan v1.3 - Pro Audit
+# SiteScan v1.3.1 - Pro Audit
 
 **Defensive website security checker - deep A-to-Z scan for small/medium websites, with a clear English report.**
 

@@ -5,13 +5,13 @@ SiteScan
 Defensive, non-destructive website audit for sites YOU own or have permission to test.
 Stdlib only - works in Termux:  python sitescan.py
 """
-import sys, os, re, ssl, socket, time, json, argparse, getpass, secrets
+import sys, os, re, ssl, socket, time, json, argparse, getpass, secrets, warnings
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin, quote, parse_qsl
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 
-UA = "SiteScan/1.3 (+defensive pro audit; authorised sites only)"
+UA = "SiteScan/1.3.1 (+defensive pro audit; authorised sites only)"
 TIMEOUT = 12
 findings = []  # dicts: sev, title, detail, fix, category
 passes = []
@@ -142,22 +142,31 @@ def check_tls(host):
         sans = [v for k, v in cert.get("subjectAltName", []) if k == "DNS"]
         if sans:
             ok("Certificate covers (SAN): " + ", ".join(sans[:12]))
-        # Old TLS probe (handshake only, no data sent)
-        for name, ver_const in (("TLS 1.0", getattr(ssl, "TLSVersion", None) and ssl.TLSVersion.TLSv1),
-                                ("TLS 1.1", getattr(ssl, "TLSVersion", None) and ssl.TLSVersion.TLSv1_1)):
-            if not ver_const:
-                continue
-            try:
-                c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                c2.check_hostname = False
-                c2.verify_mode = ssl.CERT_NONE
-                c2.minimum_version = ver_const
-                c2.maximum_version = ver_const
-                with socket.create_connection((host, 443), timeout=6) as s2:
-                    with c2.wrap_socket(s2, server_hostname=host):
-                        add("MEDIUM", f"Old {name} still accepted", "", "Disable TLS below 1.2.", "TLS")
-            except Exception:
-                pass
+        # Old TLS probe (handshake only, no data sent).
+        # Python deprecates the TLSv1/TLSv1_1 enum members themselves, so
+        # merely reading/assigning them emits DeprecationWarning spam in
+        # Termux. Suppress only that warning, only around this probe -
+        # the probe itself is intentional: we are checking the *server*
+        # does not still accept these old versions.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            tls_versions = getattr(ssl, "TLSVersion", None)
+            old_versions = (("TLS 1.0", tls_versions and tls_versions.TLSv1),
+                            ("TLS 1.1", tls_versions and tls_versions.TLSv1_1))
+            for name, ver_const in old_versions:
+                if not ver_const:
+                    continue
+                try:
+                    c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    c2.check_hostname = False
+                    c2.verify_mode = ssl.CERT_NONE
+                    c2.minimum_version = ver_const
+                    c2.maximum_version = ver_const
+                    with socket.create_connection((host, 443), timeout=6) as s2:
+                        with c2.wrap_socket(s2, server_hostname=host):
+                            add("MEDIUM", f"Old {name} still accepted", "", "Disable TLS below 1.2.", "TLS")
+                except Exception:
+                    pass
     except Exception as e:
         # Behind a proxy/VPN direct TLS may fail while HTTPS works fine.
         if os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY"):
@@ -567,7 +576,7 @@ def google_checks(base):
         return
     try:
         payload = json.dumps({
-            "client": {"clientId": "sitescan", "clientVersion": "1.3"},
+            "client": {"clientId": "sitescan", "clientVersion": "1.3.1"},
             "threatInfo": {
                 "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
                 "platformTypes": ["ANY_PLATFORM"],
@@ -608,7 +617,7 @@ def main():
     args = ap.parse_args()
     url = args.url
     if not url:
-        print("SiteScan v1.3 - Pro Audit (penetration-test-style, defensive)")
+        print("SiteScan v1.3.1 - Pro Audit (penetration-test-style, defensive)")
         print("WARNING: Only test sites you own or have written permission for.")
         print("No exploitation, no brute force, no data extraction. Benign canary markers only.")
         url = input("Enter site URL (e.g. https://example.com): ").strip()
@@ -895,7 +904,7 @@ def main():
         owasp_summary = {}
         for f in findings:
             owasp_summary[f["owasp"]] = owasp_summary.get(f["owasp"], 0) + 1
-        print(json.dumps(dict(url=base, score=score, grade=grade, version="1.3",
+        print(json.dumps(dict(url=base, score=score, grade=grade, version="1.3.1",
                               mode=("quick" if args.quick else "pro-audit"),
                               authenticated=bool(AUTH_COOKIE),
                               pages_crawled=pages_crawled, google=google_results,
